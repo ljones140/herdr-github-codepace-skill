@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+make_ssh_config() {
+  awk -v name="$1" '
+    $1 == "Host" {
+      active = ($2 == "cs." name || index($2, "cs." name ".") == 1)
+      if (active) {
+        count++
+        print "Host herdr-cs." name
+        print "    UserKnownHostsFile ~/.ssh/known_hosts"
+        print "    StrictHostKeyChecking yes"
+      }
+      next
+    }
+    active && tolower($0) !~ /^[[:space:]]*(userknownhostsfile|stricthostkeychecking|loglevel|controlmaster)[[:space:]=]/ {
+      if ($1 == "ProxyCommand") proxy = 1
+      print
+    }
+    END { if (count != 1 || !proxy) exit 1 }
+  '
+}
+
+main() {
+  if [[ $# -eq 1 && ( $1 == --help || $1 == -h ) ]]; then
+    echo 'Usage: bash herdr-codespace <codespace-name>'
+    return
+  fi
+  if [[ $# -ne 1 || ! ${1:-} =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+    echo 'Usage: bash herdr-codespace <codespace-name>' >&2
+    return 2
+  fi
+  if [[ ${CODESPACES:-} == true ]]; then
+    echo 'Run this helper on the local machine, not in a Codespace.' >&2
+    return 1
+  fi
+
+  local name="$1" host="herdr-cs.$1" config_dir="$HOME/.ssh/herdr-codespaces"
+  local machines generated config effective proxy
+  machines="$(herdr machine list)"
+  if awk -F '\t' -v host="cs.$name" '$3 == host || index($3, host ".") == 1 { found = 1 } END { exit !found }' <<<"$machines"; then
+    echo "Herdr already has a profile for $name under a cs.* alias; leaving it alone."
+    return
+  fi
+
+  generated="$(gh codespace ssh -c "$name" --config)"
+  config="$(make_ssh_config "$name" <<<"$generated")" || {
+    echo "GitHub CLI did not return a usable SSH block for $name." >&2
+    return 1
+  }
+  umask 077
+  mkdir -p "$config_dir"
+  (
+    local scratch
+    scratch="$(mktemp "$config_dir/.$name.XXXXXX")"
+    trap 'rm -f "$scratch"' EXIT
+    printf '%s\n' "$config" >"$scratch"
+    mv -f "$scratch" "$config_dir/$name.conf"
+  )
+
+  effective="$(ssh -G "$host")"
+  proxy="$(sed -n 's/^[[:space:]]*ProxyCommand[[:space:]]*/proxycommand /p' <<<"$config")"
+  if ! grep -Fxq "$proxy" <<<"$effective" ||
+     ! grep -Fxq 'stricthostkeychecking true' <<<"$effective" ||
+     ! grep -Fxq -e "userknownhostsfile $HOME/.ssh/known_hosts" -e 'userknownhostsfile ~/.ssh/known_hosts' <<<"$effective"; then
+    echo 'Put Include ~/.ssh/herdr-codespaces/*.conf near the top of ~/.ssh/config, then retry.' >&2
+    return 1
+  fi
+
+  # Trust on first use; never remove a conflicting entry or bypass a changed key.
+  ssh -n -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=60 "$host" true
+  if ! awk -F '\t' -v host="$host" '$3 == host { found = 1 } END { exit !found }' <<<"$machines"; then
+    herdr machine add "$host" --label "$host" </dev/null
+  fi
+  echo "Check the connection with: herdr machine status $host"
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi
